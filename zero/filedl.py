@@ -36,6 +36,7 @@ QUEUED, CONNECTING, RUNNING, PAUSED, DONE, ERROR, CANCELED = (
     "queued", "connecting", "downloading", "paused", "done", "error", "canceled")
 ACTIVE = {CONNECTING, RUNNING}
 FINISHED = {DONE, ERROR, CANCELED}
+_NAME_LOCK = threading.Lock()  # picking a free name and reserving it must be one step
 
 CATEGORIES = {
     "Compressed": {".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".cab", ".lz", ".lzma"},
@@ -105,6 +106,18 @@ def unique_path(folder: Path, name: str) -> Path:
         p = folder / f"{stem} ({i}){ext}"
         i += 1
     return p
+
+
+def publish(tmp: str, path: str) -> str:
+    """Give a finished download its final name without ever replacing an existing file."""
+    while True:
+        try:
+            if os.path.exists(path):
+                raise FileExistsError(path)
+            os.rename(tmp, path)  # on Windows this also fails if `path` appeared just now
+            return path
+        except FileExistsError:
+            path = str(unique_path(Path(path).parent, Path(path).name))
 
 
 def parse_speed_limit(text: str) -> int:
@@ -193,6 +206,38 @@ def _open(url: str, headers: dict, timeout: float = 30):
     return urllib.request.urlopen(req, timeout=timeout, context=_ctx())
 
 
+class FileChanged(Exception):
+    def __init__(self):
+        super().__init__("The file changed on the server during the download. Retry to start it over.")
+
+
+def _stamp(headers) -> dict:
+    """What identifies this version of the file on the server."""
+    return {"etag": headers.get("ETag", "") or "", "modified": headers.get("Last-Modified", "") or ""}
+
+
+def same_version(old: dict | None, new: dict | None) -> bool:
+    """False only when the server clearly has another version now.
+
+    Mirrors often send different ETags for identical files, so a matching date wins over the ETag.
+    """
+    old, new = old or {}, new or {}
+    if old.get("modified") and new.get("modified"):
+        return old["modified"] == new["modified"]
+    if old.get("etag") and new.get("etag"):
+        return old["etag"].removeprefix("W/") == new["etag"].removeprefix("W/")
+    return True
+
+
+def _page_instead_of_file(url: str, name: str, ctype: str) -> bool:
+    """A login or "link expired" page answered where the link promised a file."""
+    if ctype not in ("text/html", "application/xhtml+xml"):
+        return False
+    known = set().union(*CATEGORIES.values())
+    linked = Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).suffix.lower()
+    return linked in known or Path(name).suffix.lower() in known
+
+
 def probe(url: str) -> dict:
     """Ask for the first byte: tells size, range support and the file name without downloading it."""
     try:
@@ -227,7 +272,10 @@ def probe(url: str) -> dict:
                    "application/x-iso9660-image": ".iso", "video/mp4": ".mp4", "audio/mpeg": ".mp3",
                    "image/jpeg": ".jpg", "image/png": ".png", "text/html": ".html"}.get(ctype, "")
             name = (name or "download") + ext
-        return {"size": size, "resumable": resumable, "name": safe_name(name), "type": ctype}
+        if _page_instead_of_file(url, name, ctype):
+            raise ValueError("The link opened a web page instead of the file. It may have expired or need a login.")
+        return {"size": size, "resumable": resumable, "name": safe_name(name), "type": ctype,
+                "stamp": _stamp(r.headers)}
 
 
 def _human_http_error(e: Exception) -> str:
@@ -262,6 +310,7 @@ class FileWorker(QThread):
         self._lock = threading.Lock()
         self._errors: list[str] = []
         self.pause_requested = False
+        self._version: dict = {}  # ETag / Last-Modified the partial data belongs to
 
     # -- control ------------------------------------------------------------------
     def request_pause(self):
@@ -275,7 +324,8 @@ class FileWorker(QThread):
 
     def _save_meta(self, segs):
         j = self.job
-        meta = {"url": j.url, "size": j.size, "resumable": j.resumable, "segments": segs}
+        meta = {"url": j.url, "size": j.size, "resumable": j.resumable, "segments": segs,
+                "stamp": self._version}
         mp = self._meta_path(j.path)
         tmp = mp.with_suffix(".tmp")
         try:
@@ -300,14 +350,28 @@ class FileWorker(QThread):
             segs = None
             if j.path and (m := self._load_meta()) and m.get("resumable") and m.get("size"):
                 j.size, j.resumable, segs = m["size"], True, m["segments"]
+                self._version = m.get("stamp") or {}
+                try:
+                    p = probe(j.url)
+                except ValueError:
+                    raise
+                except Exception:
+                    p = None  # offline or refused: the segments retry and report it
+                if p and (p["size"] != j.size or not p["resumable"] or not same_version(self._version, p["stamp"])):
+                    # another version of the file: joining it to the old part would corrupt it
+                    segs, j.done = None, 0
+                    j.size, j.resumable, self._version = p["size"], p["resumable"], p["stamp"]
             else:
                 p = probe(j.url)
+                self._version = p["stamp"]
                 folder = Path(j.folder)
                 if j.sort:
                     folder = folder / category_of(p["name"])
                 folder.mkdir(parents=True, exist_ok=True)
                 if not j.path:
-                    j.path = str(unique_path(folder, p["name"]))
+                    with _NAME_LOCK:
+                        j.path = str(unique_path(folder, p["name"]))
+                        open(j.path + ".zlpart", "wb").close()
                     j.name = Path(j.path).name
                 j.size, j.resumable = p["size"], p["resumable"]
                 self.info.emit(j.id, j.name, j.path, j.size, j.resumable)
@@ -349,7 +413,7 @@ class FileWorker(QThread):
                     f.truncate(got)
             for attempt in range(10):  # antivirus scanners briefly lock fresh files on Windows
                 try:
-                    os.replace(tmp, j.path)
+                    final = publish(tmp, j.path)
                     break
                 except PermissionError:
                     if attempt == 9:
@@ -359,6 +423,9 @@ class FileWorker(QThread):
                 self._meta_path(j.path).unlink()
             except OSError:
                 pass
+            if final != j.path:
+                j.path, j.name = final, Path(final).name
+                self.info.emit(j.id, j.name, j.path, j.size, j.resumable)
             self.progress.emit(j.id, j.size, j.size, 0.0, 0)
             self.finished_job.emit(j.id, DONE, "")
         except Exception as e:  # network, disk, bad URL
@@ -416,6 +483,10 @@ class FileWorker(QThread):
                 with _open(j.url, headers) as r:
                     if j.resumable and r.status != 206:
                         raise OSError("The server stopped accepting resumed downloads.")
+                    total = r.headers.get("Content-Range", "").rpartition("/")[2].strip()
+                    if j.resumable and ((total.isdigit() and int(total) != j.size)
+                                        or not same_version(self._version, _stamp(r.headers))):
+                        raise FileChanged()
                     with open(tmp, "r+b") as f:
                         f.seek(start + pos)
                         while not self.stop_ev.is_set():
@@ -436,6 +507,10 @@ class FileWorker(QThread):
                     raise OSError("The server sent no data.")
             except Exception as e:
                 if self.stop_ev.is_set():
+                    return
+                if isinstance(e, FileChanged):
+                    with self._lock:
+                        self._errors.append(str(e))
                     return
                 if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404, 410) and failures >= 1:
                     with self._lock:
@@ -561,8 +636,10 @@ class FileQueue(QObject):
         self.job_changed.emit(j)
 
     def _finished(self, jid, status, error):
-        self.workers.pop(jid, None)
+        w = self.workers.pop(jid, None)
         j = self.jobs.get(jid)
+        if not j and w:
+            self._delete_partial(w.job)  # removed from the list while it was running
         if j:
             if j.status == CANCELED or status == CANCELED:
                 j.status = CANCELED
@@ -656,7 +733,7 @@ class FileQueue(QObject):
 
     def shutdown(self):
         """Pause everything (kept resumable) and save; called when the app closes."""
-        canceled = [jid for jid in self.workers if self.jobs[jid].status == CANCELED]
+        canceled = [jid for jid, w in self.workers.items() if jid not in self.jobs or w.job.status == CANCELED]
         for jid, w in list(self.workers.items()):
             for sig in (w.finished_job, w.progress, w.info):
                 try:
@@ -667,9 +744,9 @@ class FileQueue(QObject):
             w.stop_ev.set()
         for w in list(self.workers.values()):
             w.wait(5000)
-        for jid in list(self.workers):
+        for jid, w in list(self.workers.items()):
             if jid in canceled:
-                self._delete_partial(self.jobs[jid])
+                self._delete_partial(w.job)
             else:
                 self.jobs[jid].status = QUEUED  # continue on next start
         self.workers.clear()

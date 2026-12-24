@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, Signal
 
 from .binaries import child_env, kill_tree
+from .transcode import HDR_TRANSFERS, tonemap_filter
 
 # (encoder, quality args) per hardware choice and target codec
 ENCODERS = {
@@ -58,6 +59,7 @@ class Converter(QObject):
         self.target = ""
         self.encoder = "cpu"
         self.duration = 0.0
+        self.transfer = ""  # set when the source is HDR
         self._tmp = ""
         self._buf = b""
         self._tail: list[str] = []
@@ -73,7 +75,7 @@ class Converter(QObject):
         p.errorOccurred.connect(lambda e: e == QProcess.FailedToStart and self._fail("Could not start ffprobe."))
         self.proc = p
         p.start(self.ffprobe, ["-v", "error", "-select_streams", "V:0",
-                               "-show_entries", "stream=codec_name:format=duration",
+                               "-show_entries", "stream=codec_name,color_transfer:format=duration",
                                "-of", "json", path])
 
     def stop(self):
@@ -100,6 +102,7 @@ class Converter(QObject):
             data = json.loads(out or "{}")
             streams = data.get("streams") or []
             codec = (streams[0].get("codec_name") if streams else "") or ""
+            self.transfer = HDR_TRANSFERS.get(streams[0].get("color_transfer") if streams else "", "")
             self.duration = float((data.get("format") or {}).get("duration") or 0)
         except (ValueError, TypeError):
             pass
@@ -115,6 +118,8 @@ class Converter(QObject):
         args = ["-hide_banner", "-nostdin", "-y", "-i", self.path,
                 "-map", "0", "-dn", "-map_metadata", "0",
                 "-c", "copy", "-c:V", enc[0], *enc[1:]]
+        if self.transfer and self.target == "h264":
+            args += ["-filter:V", tonemap_filter(self.transfer)]  # H.264 here is 8-bit SDR
         if src.suffix.lower() == ".mp4":
             if self.target == "h265":
                 args += ["-tag:V", "hvc1"]  # lets Windows/Apple players recognise HEVC in MP4
@@ -165,6 +170,10 @@ class Converter(QObject):
             self.done.emit(True, f"Converted to {LABEL[self.target]}")
             return
         self._cleanup_tmp()
+        if self.transfer and any("No such filter" in l for l in self._tail):
+            self.transfer = ""  # a minimal ffmpeg without the colour filter
+            self._encode()
+            return
         if self.encoder != "cpu":
             # GPU encoder missing or unsupported: fall back to the CPU once
             self._tail.append(f"{self.encoder} encoder failed, retrying on CPU")

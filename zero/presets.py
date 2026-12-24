@@ -178,6 +178,11 @@ def cookie_args(settings) -> list[str]:
     return []
 
 
+def archive_name(preset: str) -> str:
+    """One "already downloaded" list per kind of output, so an MP3 isn't skipped because of the video."""
+    return f"archive-{preset.removeprefix('audio_')}.txt" if is_audio(preset) else "archive.txt"
+
+
 def build_command(job, settings, tools) -> list[str]:
     """Full yt-dlp argv for a download job."""
     cmd = [tools.ytdlp] + tools.base_args()
@@ -209,7 +214,7 @@ def build_command(job, settings, tools) -> list[str]:
         cmd.append("--embed-chapters")
     if settings.use_archive and not job.force:
         from .paths import data_dir
-        cmd += ["--download-archive", str(data_dir() / "archive.txt")]
+        cmd += ["--download-archive", str(data_dir() / archive_name(job.preset))]
     cmd += cookie_args(settings)
     if settings.rate_limit.strip():
         cmd += ["--limit-rate", settings.rate_limit.strip()]

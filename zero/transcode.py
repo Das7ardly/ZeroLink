@@ -104,6 +104,14 @@ GPU = {
     "amd": {"h264": "h264_amf", "h265": "hevc_amf", "av1": "av1_amf"},
 }
 
+HDR_TRANSFERS = {"smpte2084": "smpte2084", "arib-std-b67": "arib-std-b67"}
+
+
+def tonemap_filter(transfer: str) -> str:
+    """HDR (PQ or HLG) to normal SDR colours, for 8-bit outputs that can't carry HDR."""
+    return (f"zscale=tin={transfer}:pin=bt2020:min=2020_ncl:t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+
 
 # --------------------------------------------------------------------------------------
 # Probe
@@ -122,6 +130,16 @@ class Stream:
     channels: int = 0
     bitrate: int = 0   # bits/s, 0 if unknown
     cover: bool = False
+    transfer: str = ""  # colour transfer, tells HDR from SDR
+
+    @property
+    def res(self) -> int:
+        """Short side: a 1080x1920 phone clip is 1080p."""
+        return min(self.width, self.height) if self.width and self.height else self.height
+
+    @property
+    def hdr(self) -> bool:
+        return self.transfer in HDR_TRANSFERS
 
 
 @dataclass
@@ -132,6 +150,7 @@ class MediaInfo:
     bitrate: int = 0
     format: str = ""
     streams: list[Stream] = field(default_factory=list)
+    attachments: int = 0  # fonts and other files inside an MKV
     error: str = ""
 
     @property
@@ -172,6 +191,16 @@ def _fps(rate: str | None) -> float:
         return 0.0
 
 
+def _sideways(stream: dict) -> bool:
+    """Phone clips are stored landscape with a rotation flag; ffmpeg turns them upright."""
+    rot = next((d["rotation"] for d in stream.get("side_data_list") or [] if "rotation" in d),
+               (stream.get("tags") or {}).get("rotate", 0))
+    try:
+        return round(float(rot)) % 180 != 0
+    except (TypeError, ValueError):
+        return False
+
+
 def probe(path: str, ffprobe: str) -> MediaInfo:
     info = MediaInfo(path=path)
     try:
@@ -191,14 +220,18 @@ def probe(path: str, ffprobe: str) -> MediaInfo:
     info.format = fmt.get("format_name", "")
     for s in data.get("streams") or []:
         kind = s.get("codec_type")
+        info.attachments += kind == "attachment"
         if kind not in ("video", "audio", "subtitle"):
             continue
         tags = s.get("tags") or {}
         disp = s.get("disposition") or {}
+        w, h = int(s.get("width") or 0), int(s.get("height") or 0)
+        if _sideways(s):
+            w, h = h, w
         info.streams.append(Stream(
             index=int(s.get("index", 0)), kind=kind, codec=(s.get("codec_name") or "").lower(),
             lang=tags.get("language", ""), title=tags.get("title", ""),
-            width=int(s.get("width") or 0), height=int(s.get("height") or 0),
+            width=w, height=h, transfer=s.get("color_transfer") or "",
             fps=_fps(s.get("avg_frame_rate") or s.get("r_frame_rate")),
             channels=int(s.get("channels") or 0), bitrate=int(s.get("bit_rate") or 0),
             cover=bool(disp.get("attached_pic")),
@@ -231,6 +264,7 @@ class Options:
     encoder: str = "cpu"           # cpu | nvidia | intel | amd
     anim_fps: int = 0              # 0 = by quality
     anim_width: int = 0
+    tonemap: bool = True           # HDR to SDR for H.264, GIF and WebP
 
 
 @dataclass
@@ -243,6 +277,7 @@ class Plan:
     extra_outputs: list[str] = field(default_factory=list)
     passlog: str = ""
     uses_gpu: bool = False
+    tonemaps: bool = False
 
 
 class PlanError(Exception):
@@ -276,7 +311,7 @@ def resolve_vcodec(info: MediaInfo, o: Options) -> str:
         return "copy"
     allowed = COPY_VIDEO.get(t)
     can_copy = allowed is None or v.codec in allowed
-    must_encode = o.size_mode == "target" or (o.height and v.height and o.height < v.height)
+    must_encode = o.size_mode == "target" or (o.height and v.res and o.height < v.res)
     if o.vcodec == "copy":
         if not can_copy:
             raise PlanError(f"{v.codec.upper()} video can't go into {t.upper()} without re-encoding. "
@@ -285,8 +320,15 @@ def resolve_vcodec(info: MediaInfo, o: Options) -> str:
             raise PlanError("Resizing or a target size needs re-encoding. Pick a codec instead of 'Keep original'.")
         return "copy"
     if o.vcodec == "auto":
+        # Copied video can only start on a keyframe. MP4 and MOV hide the extra seconds with an edit
+        # list; other containers would show them, so an exact start needs a re-encode there.
+        rough_cut = bool(o.trim_start) and t not in ("mp4", "mov")
         if can_copy and not must_encode and o.quality == "balanced":
-            return "copy"
+            if not rough_cut:
+                return "copy"
+            same = {"h264": "h264", "hevc": "h265", "av1": "av1", "vp9": "vp9"}.get(v.codec)
+            if same and same in ALLOWED_VCODECS.get(t, {same}):
+                return same
         return DEFAULT_VCODEC[t]
     if t in ALLOWED_VCODECS and o.vcodec not in ALLOWED_VCODECS[t]:
         raise PlanError(f"{TARGET[t].label} can't hold {VCODEC_LABEL[o.vcodec]}. "
@@ -294,16 +336,17 @@ def resolve_vcodec(info: MediaInfo, o: Options) -> str:
     return o.vcodec
 
 
-def _scale_height(info: MediaInfo, o: Options, video_kbps: float | None, vcodec: str) -> int:
+def _scale_res(info: MediaInfo, o: Options, video_kbps: float | None, vcodec: str) -> int:
+    """New size of the short side, or 0 to keep it."""
     v = info.video
-    if not v or not v.height:
+    if not v or not v.res:
         return 0
-    want = o.height if o.height and o.height < v.height else 0
+    want = o.height if o.height and o.height < v.res else 0
     if video_kbps is not None and not o.height:
         # target size: drop resolution when the bitrate can't carry it
         k = video_kbps / (0.7 if vcodec in ("h265", "av1", "vp9") else 1.0)
         auto = 360 if k < 400 else 480 if k < 800 else 720 if k < 1600 else 1080 if k < 3500 else 0
-        if auto and auto < v.height:
+        if auto and auto < v.res:
             want = auto
     return want
 
@@ -330,7 +373,7 @@ def _video_encode_args(vcodec: str, o: Options, kbps: float | None, pass_no: int
     if vcodec == "h264":
         args = ["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"]
         # mbtree off in 2-pass: some x264 builds crash in pass 2 with it ("MV out of thread range")
-        args += ["-b:v", f"{int(kbps)}k", "-pass", str(pass_no), "-passlogfile", passlog,
+        args += ["-b:v", f"{int(kbps)}k", "-pass:v", str(pass_no), "-passlogfile:v", passlog,
                  "-x264-params", "mbtree=0"] if kbps else ["-crf", str(CRF["h264"][qi])]
     elif vcodec == "h265":
         args = ["-c:v", "libx265", "-preset", "medium"]
@@ -342,7 +385,7 @@ def _video_encode_args(vcodec: str, o: Options, kbps: float | None, pass_no: int
             args += ["-tag:v", "hvc1"]
     elif vcodec == "vp9":
         args = ["-c:v", "libvpx-vp9", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4"]
-        args += ["-b:v", f"{int(kbps)}k", "-pass", str(pass_no), "-passlogfile", passlog] if kbps else ["-crf", str(CRF["vp9"][qi]), "-b:v", "0"]
+        args += ["-b:v", f"{int(kbps)}k", "-pass:v", str(pass_no), "-passlogfile:v", passlog] if kbps else ["-crf", str(CRF["vp9"][qi]), "-b:v", "0"]
     elif vcodec == "av1":
         args = ["-c:v", "libsvtav1", "-preset", "8"]
         args += ["-b:v", f"{int(kbps)}k", "-svtav1-params", "rc=1"] if kbps else ["-crf", str(CRF["av1"][qi])]
@@ -447,14 +490,16 @@ def build_plan(info: MediaInfo, o: Options, temp_dir: str) -> Plan:
         fps = o.anim_fps or (10, 15, 20)[qi]
         width = o.anim_width or (360, 480, 720)[qi]
         width = min(width, info.video.width or width)
+        tone = tonemap_filter(info.video.transfer) + "," if info.video.hdr and o.tonemap else ""
         if o.target == "gif":
-            vf = (f"[0:{info.video.index}]fps={fps},scale={width}:-1:flags=lanczos,split[a][b];"
+            vf = (f"[0:{info.video.index}]{tone}fps={fps},scale={width}:-1:flags=lanczos,split[a][b];"
                   f"[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5[out]")
             args = pre + ["-filter_complex", vf, "-map", "[out]", "-an", "-loop", "0"]
         else:
-            args = pre + ["-map", f"0:{info.video.index}", "-an", "-vf", f"fps={fps},scale={width}:-1:flags=lanczos",
+            args = pre + ["-map", f"0:{info.video.index}", "-an", "-vf", f"{tone}fps={fps},scale={width}:-1:flags=lanczos",
                           "-c:v", "libwebp_anim", "-loop", "0", "-q:v", str((50, 70, 85)[qi]), "-compression_level", "4"]
-        return Plan([args + post + [tmp]], out, tmp, dur, f"{o.target.upper()} {width}px {fps} fps")
+        return Plan([args + post + [tmp]], out, tmp, dur, f"{o.target.upper()} {width}px {fps} fps",
+                    tonemaps=bool(tone))
 
     # ---- video
     if not info.video and not info.audio:
@@ -464,16 +509,17 @@ def build_plan(info: MediaInfo, o: Options, temp_dir: str) -> Plan:
     video_kbps = None
     audio_target_kbps = None
     if o.size_mode == "target":
-        total_kbps = o.target_mb * 8 * 1024 * 1024 / max(dur, 0.1) / 1000 * 0.96
+        margin = 0.96 if vcodec in ("h264", "h265") else 0.90  # VP9 and AV1 overshoot by a few percent
+        total_kbps = o.target_mb * 8 * 1024 * 1024 / max(dur, 0.1) / 1000 * margin
         audio_target_kbps = 128 if total_kbps >= 1000 else 96 if total_kbps >= 300 else 64
         if not info.audio:
             audio_target_kbps = 0
         video_kbps = total_kbps - audio_target_kbps * max(1, len(info.audio))
         if video_kbps < 60:
-            min_mb = dur * (60 + audio_target_kbps * max(1, len(info.audio))) * 1000 / 8 / 1024 / 1024 / 0.96
+            min_mb = dur * (60 + audio_target_kbps * max(1, len(info.audio))) * 1000 / 8 / 1024 / 1024 / margin
             raise PlanError(f"{o.target_mb:g} MB is too small for {dur / 60:.1f} minutes of video. "
                             f"Trim it or pick at least {min_mb:.0f} MB.")
-    height = _scale_height(info, o, video_kbps, vcodec) if vcodec != "copy" else 0
+    height = _scale_res(info, o, video_kbps, vcodec) if vcodec != "copy" else 0
 
     maps = ["-map", f"0:{info.video.index}"] if info.video else []
     for a in info.audio:
@@ -485,6 +531,10 @@ def build_plan(info: MediaInfo, o: Options, temp_dir: str) -> Plan:
             sub_maps += ["-map", f"0:{s.index}"]
         if keep:
             sub_codec = ["-c:s", {"mkv": "copy", "mp4": "mov_text", "mov": "mov_text", "webm": "webvtt"}[container]]
+
+        if container == "mkv" and info.attachments:
+            sub_maps += ["-map", "0:t"]  # fonts that styled subtitles need
+            sub_codec += ["-c:t", "copy"]
 
     # audio codec per track
     acopy_ok = COPY_AUDIO.get(container)
@@ -501,7 +551,17 @@ def build_plan(info: MediaInfo, o: Options, temp_dir: str) -> Plan:
     if o.normalize:
         a_args += af
 
-    vf = ["-vf", f"scale=-2:{height}"] if height else []
+    if o.trim_start and container not in ("mp4", "mov") and (vcodec != "copy" or not info.video):
+        # copied audio and subtitles would otherwise start at the keyframe before the cut
+        a_args += ["-copypriorss:a", "0", "-copypriorss:s", "0"]
+
+    filters = []
+    tonemaps = bool(info.video and info.video.hdr and vcodec == "h264" and o.tonemap)
+    if height:
+        filters.append(f"scale={height}:-2" if info.video.width < info.video.height else f"scale=-2:{height}")
+    if tonemaps:
+        filters.append(tonemap_filter(info.video.transfer))
+    vf = ["-vf", ",".join(filters)] if filters else []
     common_tail = ["-map_metadata", "0"] + (["-map_chapters", "0"] if container not in ("avi", "ts") else [])
     if container in ("mp4", "mov"):
         common_tail += ["-movflags", "+faststart"]
@@ -513,6 +573,8 @@ def build_plan(info: MediaInfo, o: Options, temp_dir: str) -> Plan:
             v_args += ["-bsf:v", f"{info.video.codec}_mp4toannexb"]
         passes = [pre + maps + sub_maps + v_args + a_args + sub_codec + common_tail + post + [tmp]]
         what = "Remux: codecs kept, no quality loss" if info.video else "Audio"
+        if info.video and o.trim_start and container not in ("mp4", "mov"):
+            what += ". The cut starts a little early, on the previous keyframe"
     elif video_kbps and vcodec in ("h264", "h265", "vp9"):
         p1, _ = _video_encode_args(vcodec, o, video_kbps, 1, passlog, container)
         p2, _ = _video_encode_args(vcodec, o, video_kbps, 2, passlog, container)
@@ -526,7 +588,9 @@ def build_plan(info: MediaInfo, o: Options, temp_dir: str) -> Plan:
         passes = [pre + maps + sub_maps + vf + v_args + a_args + sub_codec + common_tail + post + [tmp]]
         what = f"{VCODEC_LABEL[vcodec]}{f' {height}p' if height else ''}" + (
             f", about {o.target_mb:g} MB" if video_kbps else f", {dict(QUALITIES)[o.quality].lower()}")
-    return Plan(passes, out, tmp, dur, what, passlog=passlog, uses_gpu=uses_gpu)
+    if tonemaps:
+        what += ", HDR to SDR"
+    return Plan(passes, out, tmp, dur, what, passlog=passlog, uses_gpu=uses_gpu, tonemaps=tonemaps)
 
 
 # --------------------------------------------------------------------------------------
@@ -578,8 +642,8 @@ def estimate(info: MediaInfo, o: Options) -> tuple[int, str]:
     if vcodec == "copy":
         return int(info.size * frac), "same quality"
     v = info.video
-    h = min(o.height, v.height) if o.height and v.height else v.height
-    w = (v.width * h / v.height) if v.height else v.width
+    k = min(1.0, o.height / v.res) if o.height and v.res else 1.0
+    w, h = v.width * k, v.height * k
     fps = v.fps or 30
     vbytes = w * h * fps * _BPP[vcodec] * _QMUL[o.quality] * dur / 8
     src_v = (v.bitrate or max(0, info.bitrate - sum(a.bitrate for a in info.audio))) * dur / 8

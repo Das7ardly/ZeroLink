@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 from . import presets
 from .binaries import child_env, kill_tree
+from .estimate import res_of
 
 
 @dataclass
@@ -87,11 +88,11 @@ def _format_options(info: dict) -> tuple[list[FormatOption], int]:
 
     video = [f for f in fmts if f.get("vcodec") not in (None, "none") and f.get("height")]
     audio = [f for f in fmts if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
-    video.sort(key=lambda f: (f.get("height") or 0, f.get("fps") or 0, f.get("tbr") or 0), reverse=True)
+    video.sort(key=lambda f: (res_of(f), f.get("fps") or 0, f.get("tbr") or 0), reverse=True)
     audio.sort(key=lambda f: f.get("abr") or f.get("tbr") or 0, reverse=True)
 
     for f in video:
-        h = int(f.get("height") or 0)
+        h = res_of(f)
         max_h = max(max_h, h)
         fps = f.get("fps")
         fps_s = str(int(fps)) if fps and fps > 30 else ""

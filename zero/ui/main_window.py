@@ -175,7 +175,7 @@ class MainWindow(QMainWindow):
         if QSystemTrayIcon.isSystemTrayAvailable() and not self.app_icon.isNull():
             self.tray = QSystemTrayIcon(self.app_icon, self)
             self.tray.setToolTip("ZeroLink")
-            self.tray.activated.connect(lambda *_: (self.showNormal(), self.activateWindow()))
+            self.tray.activated.connect(lambda *_: self.bring_to_front())
             self.tray.messageClicked.connect(self._open_last)
             self.tray.show()
         self._last_file = ""
@@ -188,6 +188,12 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.panel.url.setFocus)
         self.manager.restore()
         QTimer.singleShot(300, self._first_run_check)
+
+    def bring_to_front(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)  # a maximized window stays maximized
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     # -- navigation ----------------------------------------------------------
     def _go(self, idx: int):

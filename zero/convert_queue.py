@@ -314,6 +314,12 @@ class ConvertQueue(QObject):
             self._cleanup(failed=it.status != DONE)
         else:
             self._cleanup(failed=True)
+            if plan and plan.tonemaps and "zscale" in it.log and "No such filter" in it.log:
+                # a minimal ffmpeg without the colour filter: convert without tone mapping
+                self.current = None
+                it.options = replace(it.options, tonemap=False)
+                self._run(it, gpu_retry=self._gpu_retry)
+                return
             if plan and plan.uses_gpu and not self._gpu_retry:
                 # GPU encoder missing or unsupported: try once more on the CPU
                 self.current = None

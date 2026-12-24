@@ -10,7 +10,8 @@ APP_NAME = "ZeroLink"
 LEGACY_NAME = "ZERO"  # earlier name: settings, history and tools are carried over
 IS_WINDOWS = sys.platform == "win32"
 EXE = ".exe" if IS_WINDOWS else ""
-_CARRY_OVER = ("settings.json", "history.db", "archive.txt", "queue.json")
+_CARRY_OVER = ("settings.json", "history.db", "archive.txt", "archive-mp3.txt", "archive-m4a.txt",
+               "archive-best.txt", "queue.json")
 
 
 def app_dir() -> Path:

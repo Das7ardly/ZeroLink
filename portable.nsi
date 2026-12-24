@@ -3,7 +3,7 @@
 Unicode true
 Target amd64-unicode
 !ifndef VERSION
-  !define VERSION "3.1.0"
+  !define VERSION "3.1.1"
 !endif
 Name "ZeroLink Download Toolkit (portable)"
 OutFile "ZeroLink-Portable-${VERSION}.exe"

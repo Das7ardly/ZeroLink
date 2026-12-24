@@ -10,6 +10,7 @@ For anything that isn't a video page: installers, archives, ISOs, PDFs, fonts, a
 - Up to 16 connections per file when the server allows byte ranges, so big files come down faster. Use 1 or 2 if a site limits connections.
 - Pause, resume and retry. Progress is kept in a small `.zlpart.json` file next to the partial `.zlpart` download, so downloads continue after closing ZeroLink, a crash or a reboot.
 - File names come from the server (Content-Disposition, Cyrillic included) or the link; an existing file is never overwritten, a new one gets "(1)".
+- If the file on the server changed while a download was paused, it starts over instead of mixing two versions. A link that opens a login or "expired" page is reported as an error.
 - Optional sorting into Programs, Compressed, Disk images, Documents, Video, Music, Images, Fonts or Other.
 - The speed limit from Settings applies here too; Settings also sets how many files download at once.
 - A link ending in .zip, .exe, .iso, .pdf and similar, pasted on the Video & audio page or copied while clipboard watching is on, goes to Files automatically. When yt-dlp can't read a link, "Download as a file instead" sends it here.
@@ -24,7 +25,7 @@ Drop files or a whole folder onto the list (or use Add files / Add folder), pick
 - Animated GIF (with an optimized palette) and animated WebP, with width and frame rate.
 - Subtitles out: every text subtitle track to SRT, ASS or VTT.
 - Size: Smaller / Balanced / Best quality, or fit a size: Discord 10 MB, WhatsApp 16 MB, email 25 MB, Viber 200 MB or any custom MB. Fitting a size encodes twice (2-pass) and lowers the resolution when the size can't carry it. Files already under the size are only remuxed.
-- Resolution down to 360p, trim (from/to), even loudness (EBU R128, -16 LUFS), keep subtitles, keep all audio tracks.
+- Resolution down to 360p (the short side, so vertical clips keep their quality), HDR to SDR for H.264, trim (from/to), even loudness (EBU R128, -16 LUFS), keep subtitles, keep all audio tracks.
 - Every file shows its size before and the expected size after; the panel shows what will happen to the selected file.
 - The GPU encoder from Settings → Converter is used for quality-based H.264/H.265/AV1 encodes, with an automatic retry on the CPU.
 - Results are saved next to the original (or a folder you pick) and never overwrite it.
@@ -43,19 +44,19 @@ Drop files or a whole folder onto the list (or use Add files / Add folder), pick
 - Subtitles in the languages you choose, including auto-generated ones, embedded in the file and also saved as .srt.
 - A queue with 1–8 downloads at once, plus pause, resume, cancel, retry and per-item error details. Unfinished downloads resume after you restart the app.
 - History with search, open file, show in folder and download again.
-- Skips videos you already downloaded (an archive of video IDs).
+- Skips videos you already downloaded (an archive of video IDs, separate for video, MP3, M4A and original audio).
 - Embeds the cover thumbnail, metadata and chapters.
 - Optional: browser cookies for members-only or age-restricted videos, a speed limit, clipboard watching, and a notification when a download finishes.
 - **Update yt-dlp** button. When YouTube changes something and downloads start failing, one click usually fixes it.
 
 ## Install (no Python needed)
 
-1. Double-click **ZeroLink-Setup-3.1.0.exe**.
+1. Double-click **ZeroLink-Setup-3.1.1.exe**.
 2. If Windows shows "Windows protected your PC", click **More info**, then **Run anyway**. Windows shows this for any app that isn't signed with a paid code-signing certificate.
 3. Click Next a few times. ZeroLink installs for your Windows user only, so it never asks for an administrator password. You get a Start menu entry and, if you leave the box ticked, a desktop icon.
 4. To remove it, go to **Settings → Apps → Installed apps → ZeroLink → Uninstall**.
 
-**Portable version:** double-click **ZeroLink-Portable-3.1.0.exe** and choose a folder; a USB stick works too. It unpacks ZeroLink there without installing anything. Start it with `ZeroLink.exe` in that folder. Settings, history and tools stay in a `data` folder next to it (that's what `portable.txt` does; delete that file to use %LOCALAPPDATA%\ZeroLink instead). To remove it, delete the folder.
+**Portable version:** double-click **ZeroLink-Portable-3.1.1.exe** and choose a folder; a USB stick works too. It unpacks ZeroLink there without installing anything. Start it with `ZeroLink.exe` in that folder. Settings, history and tools stay in a `data` folder next to it (that's what `portable.txt` does; delete that file to use %LOCALAPPDATA%\ZeroLink instead). To remove it, delete the folder.
 
 Works on Windows 10 (version 1903 or newer) and Windows 11, 64-bit.
 
@@ -73,6 +74,8 @@ ZeroLink offers to download three official tools into `%LOCALAPPDATA%\ZeroLink\b
 | yt-dlp.exe | The download engine | github.com/yt-dlp/yt-dlp |
 | ffmpeg.exe, ffprobe.exe | Merging, MP3 conversion, embedding | github.com/yt-dlp/FFmpeg-Builds |
 | deno.exe | Solves YouTube's JavaScript challenges (yt-dlp needs a JS runtime for YouTube since late 2025) | github.com/denoland/deno |
+
+Each download is checked against the SHA-256 the project publishes; a file that doesn't match isn't installed.
 
 You can re-run this any time from **Settings → Install / repair components**.
 
@@ -96,6 +99,7 @@ zero/
   transcode.py          Convert tab: probing, output presets, ffmpeg command plans, size estimates
   convert_queue.py      runs conversion plans with progress, cancel and GPU-to-CPU retry
   filedl.py             Files tab engine: multi-connection, resumable direct downloads
+  single.py             one running copy per data folder
   history.py            SQLite history
   settings.py           JSON settings
   ui/                   PySide6 interface (main window, download panel, queue, convert, history, settings)
@@ -109,6 +113,8 @@ tools/                  Linux -> Windows build script
 Each download is a separate `yt-dlp.exe` process. ZeroLink reads its progress as JSON lines (`--progress-template`) and gets the final file path from `--print after_move:filepath`. yt-dlp is not compiled into the app, so `yt-dlp -U` can update the engine without rebuilding ZeroLink. Partial files go to a hidden `.zero-tmp\<job>` folder inside your download folder, so two downloads of the same video (for example MP4 and MP3) never overwrite each other.
 
 App data (settings, history, queue, archive, tools) lives in `%LOCALAPPDATA%\ZeroLink`.
+
+Tests: `pip install pytest`, then `python -m pytest tests` (needs ffmpeg and ffprobe on PATH).
 
 ## Interface
 

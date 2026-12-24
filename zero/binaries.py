@@ -6,7 +6,9 @@ something, without rebuilding ZeroLink.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +26,26 @@ NO_WINDOW = 0x08000000 if IS_WINDOWS else 0  # CREATE_NO_WINDOW
 YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 FFMPEG_URL = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
 DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+
+# SHA-256 lists the projects publish next to each file
+CHECKSUMS = {
+    YTDLP_URL: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+    FFMPEG_URL: "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+    DENO_URL: DENO_URL + ".sha256sum",
+}
+
+
+def expected_sha256(text: str, filename: str) -> str:
+    """The hash for `filename` from a "hash  name" list, or from a file about that one download."""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == filename and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            return parts[0].lower()
+    if filename in text:  # deno: PowerShell style "Hash : ..." with the path below it
+        found = re.findall(r"\b[0-9a-fA-F]{64}\b", text)
+        if len(found) == 1:
+            return found[0].lower()
+    return ""
 
 
 def _find(name: str) -> str | None:
@@ -147,6 +169,23 @@ class ToolInstaller(QThread):
                 done += len(chunk)
                 self.progress.emit(label, done, total)
 
+    def _fetch(self, url: str, dest: Path, label: str) -> None:
+        """Download and check against the published SHA-256. Nothing unverified gets installed."""
+        name = url.rsplit("/", 1)[-1]
+        for attempt in range(2):  # a release can be swapped between the two requests: try once more
+            req = urllib.request.Request(CHECKSUMS[url], headers={"User-Agent": "ZeroLink/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                want = expected_sha256(r.read(1024 * 1024).decode("utf-8", "replace"), name)
+            if not want:
+                raise RuntimeError(f"No checksum was published for {label}, so it wasn't installed. Try again later.")
+            self._download(url, dest, label)
+            self.status.emit(f"Checking {label}…")
+            with open(dest, "rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() == want:
+                    return
+        raise RuntimeError(f"The downloaded {label} doesn't match its published checksum, so it wasn't installed. "
+                           "Try again later.")
+
     @staticmethod
     def _extract(zip_path: Path, wanted: list[str], dest_dir: Path) -> None:
         with zipfile.ZipFile(zip_path) as z:
@@ -169,16 +208,16 @@ class ToolInstaller(QThread):
                 tmp = Path(td)
                 if "yt-dlp" in self.components:
                     self.status.emit("Downloading yt-dlp…")
-                    self._download(YTDLP_URL, tmp / "yt-dlp.exe", "yt-dlp")
+                    self._fetch(YTDLP_URL, tmp / "yt-dlp.exe", "yt-dlp")
                     shutil.move(str(tmp / "yt-dlp.exe"), bdir / "yt-dlp.exe")
                 if "ffmpeg" in self.components:
                     self.status.emit("Downloading ffmpeg…")
-                    self._download(FFMPEG_URL, tmp / "ffmpeg.zip", "ffmpeg")
+                    self._fetch(FFMPEG_URL, tmp / "ffmpeg.zip", "ffmpeg")
                     self.status.emit("Unpacking ffmpeg…")
                     self._extract(tmp / "ffmpeg.zip", ["ffmpeg.exe", "ffprobe.exe"], bdir)
                 if "deno" in self.components:
                     self.status.emit("Downloading deno (needed for YouTube)…")
-                    self._download(DENO_URL, tmp / "deno.zip", "deno")
+                    self._fetch(DENO_URL, tmp / "deno.zip", "deno")
                     self._extract(tmp / "deno.zip", ["deno.exe"], bdir)
         except Exception as e:  # network errors, disk errors, cancel
             self.done.emit(False, str(e))

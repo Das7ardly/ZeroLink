@@ -4,7 +4,7 @@
 Unicode true
 Target amd64-unicode
 !ifndef VERSION
-  !define VERSION "3.1.0"
+  !define VERSION "3.1.1"
 !endif
 !define APP "ZeroLink"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"

@@ -300,6 +300,7 @@ class QueueManager(QObject):
         self.order: list[str] = []
         self.runners: dict[str, JobRunner] = {}
         self.logs: dict[str, str] = {}
+        self._closing = False
         self._save_timer = QTimer(self, singleShot=True, interval=800)
         self._save_timer.timeout.connect(self.save)
 
@@ -381,15 +382,18 @@ class QueueManager(QObject):
         return r.log if r else self.logs.get(job_id, "")
 
     def shutdown(self):
-        """App closing: stop running jobs as paused so they resume next launch."""
+        """App closing: stop running jobs and put them back in line, so they continue next launch."""
+        self._closing = True
         for r in list(self.runners.values()):
             r.stop(PAUSED)
+            r.job.status, r.job.stage = QUEUED, ""
+        self._save_timer.stop()
         self.save()
 
     # -- scheduling -------------------------------------------------------
     def schedule(self):
         tools = self.tools_getter()
-        if not tools.ytdlp:
+        if self._closing or not tools.ytdlp:
             return
         limit = max(1, int(self.settings.max_concurrent))
         for jid in self.order:
@@ -421,7 +425,8 @@ class QueueManager(QObject):
 
     # -- persistence -------------------------------------------------------
     def _dirty(self):
-        self._save_timer.start()
+        if not self._closing:
+            self._save_timer.start()
 
     def save(self):
         keep = []
@@ -431,10 +436,12 @@ class QueueManager(QObject):
                 continue
             d = j.to_dict()
             if d["status"] in ACTIVE:
-                d["status"], d["stage"] = PAUSED, "Paused"
+                d["status"], d["stage"] = QUEUED, ""
             keep.append(d)
         try:
-            self.queue_file.write_text(json.dumps(keep, indent=1, ensure_ascii=False), encoding="utf-8")
+            tmp = self.queue_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(keep, indent=1, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.queue_file)
         except OSError:
             pass
 
@@ -446,7 +453,7 @@ class QueueManager(QObject):
         for d in items:
             job = Job.from_dict(d)
             if job.status in ACTIVE:
-                job.status, job.stage = PAUSED, "Paused"
+                job.status, job.stage = QUEUED, ""
             self.jobs[job.id] = job
             self.order.append(job.id)
             self.job_added.emit(job)

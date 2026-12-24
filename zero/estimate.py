@@ -61,6 +61,12 @@ def fmt_size(f: dict, duration: float | None) -> float:
     return float(s or 0)
 
 
+def res_of(f: dict) -> int:
+    """The "p" number, like yt-dlp's `res`: the short side, so a 1080x1920 clip is 1080p."""
+    h, w = int(f.get("height") or 0), int(f.get("width") or 0)
+    return min(h, w) if h and w else h
+
+
 def _hdr_score(f):
     dr = (f.get("dynamic_range") or "SDR").upper()
     if dr == "SDR":
@@ -100,7 +106,7 @@ def sort_fields(preset: str, container: str, vcodec: str, convert: bool) -> list
 
 def _video_key(f: dict, fields: list[tuple], duration):
     key = []
-    h = f.get("height") or 0
+    h = res_of(f)
     for name, arg in fields:
         if name == "res":
             key.append((1, h) if arg is None or h <= arg else (0, -h))
@@ -177,13 +183,13 @@ def estimate(info: dict, preset: str, container: str = "mp4", vcodec: str = "aut
             return Estimate(0)
         a = None if has_audio == "1" else best_audio(formats, container, duration)
         size = fmt_size(v, duration) + (fmt_size(a, duration) if a else 0)
-        return Estimate(size, v, a, source_codec=codec_family(v.get("vcodec")), height=v.get("height") or 0)
+        return Estimate(size, v, a, source_codec=codec_family(v.get("vcodec")), height=res_of(v))
 
     videos = [f for f in formats if f.get("vcodec") not in (None, "none") and f.get("height")]
     if not videos:
         # audio+video single file (many non-YouTube sites)
-        best = max(formats, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
-        return Estimate(fmt_size(best, duration), best, None, height=best.get("height") or 0)
+        best = max(formats, key=lambda f: (res_of(f), f.get("tbr") or 0))
+        return Estimate(fmt_size(best, duration), best, None, height=res_of(best))
 
     fields = sort_fields(preset, container, vcodec, convert)
     v = max(videos, key=lambda f: _video_key(f, fields, duration))
@@ -194,7 +200,7 @@ def estimate(info: dict, preset: str, container: str = "mp4", vcodec: str = "aut
     converts = convert and vcodec in ("h264", "h265") and fam != vcodec
     if converts:
         vsize *= _CONVERT_FACTOR.get((fam, vcodec), 1.0)
-    return Estimate(vsize + asize if vsize else 0, v, a, converts, fam, v.get("height") or 0)
+    return Estimate(vsize + asize if vsize else 0, v, a, converts, fam, res_of(v))
 
 
 def delta_text(size: float, base: float) -> str:
